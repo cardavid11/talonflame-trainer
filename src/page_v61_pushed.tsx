@@ -1210,6 +1210,37 @@ interface SavedState { v?: number; hist: Rec[]; order?: Order; quality?: Quality
 interface Game { phase: Phase; mode: Mode; first: boolean; seed: number; hand7: number[]; mull: number; mullHands: number[][]; drew: number; s: S | null; w: World | null; steps: Step[] }
 const snap = (s: S, w: World): Snap => ({ s: copyS(s), deck: w.deck.slice(), prizes: w.prizes.slice(), rs: w.rng.s });
 const unsnapW = (p: Snap): World => { const r = new Rng(1); r.s = p.rs; return { deck: p.deck.slice(), prizes: p.prizes.slice(), rng: r }; };
+// A World holds a Rng object. The saved game goes through JSON, which turns that Rng into a bare {s} with no methods, so a hand
+// restored after a reload (the phone browser reloads the tab) could not shuffle: the search threw "w.rng.shuffle is not a function"
+// halfway through taking its cards, and every retry then failed with "take: world" (the cards were already gone from the hidden deck
+// but still counted in s.K). reviveWorld rebuilds the Rng; cloneWorld lets a move run on a copy so a throw can never half-update the deck.
+function reviveWorld(w: unknown): World | null {
+  const x = w as { deck?: unknown; prizes?: unknown; rng?: { s?: unknown } } | null;
+  if (!x || !Array.isArray(x.deck) || !Array.isArray(x.prizes) || !x.rng || typeof x.rng.s !== "number") return null;
+  if (x.prizes.length !== N || x.deck.some((c: unknown) => typeof c !== "number" || c < 0 || c >= N || c !== Math.floor(c))) return null;
+  const r = new Rng(1); r.s = x.rng.s >>> 0;
+  return { deck: (x.deck as number[]).slice(), prizes: (x.prizes as number[]).slice(), rng: r };
+}
+const cloneWorld = (w: World): World => { const r = new Rng(1); r.s = w.rng.s; return { deck: w.deck.slice(), prizes: w.prizes.slice(), rng: r }; };
+// does what the player knows (s.K / s.U) agree with the real hidden deck and prizes (w)?
+function worldMatches(s: S, w: World): boolean {
+  const dc = countsOf(w.deck);
+  for (let i = 0; i < N; i++) {
+    if (!(s.K[i] >= 0) || !(s.U[i] >= 0) || s.K[i] > dc[i]) return false;
+    if (s.rev ? s.K[i] !== dc[i] : s.K[i] + s.U[i] !== dc[i] + w.prizes[i]) return false;
+  }
+  return true;
+}
+// a saved hand is only resumed when it is complete and consistent; otherwise it is dropped (the player just deals a new hand)
+function restoreGame(g: Game): Game | null {
+  const w = reviveWorld(g.w); if (!w) return null;
+  const ok = (a: unknown): boolean => Array.isArray(a) && a.length === N && (a as unknown[]).every((v: unknown) => typeof v === "number" && v >= 0);
+  if (g.phase === "setup") return g.s === null && ok(g.hand7) && Array.isArray(g.steps) ? { ...g, w } : null;
+  if (g.phase !== "play" && g.phase !== "done") return null;
+  const s = g.s; if (!s || !Array.isArray(g.steps) || !ok(s.hand) || !ok(s.K) || !ok(s.U) || !ok(s.disc)) return null;
+  if (g.phase === "play" && !worldMatches(s, w)) return null;
+  return { ...g, w };
+}
 const normKey = (a: Act): string => {
   if ((a.k === "end" || a.k === "hunt" || a.k === "lillie" || a.k === "judge") && (!a.lz || a.lz.length === 0)) return a.k;
   if (a.k === "choose") return "choose:" + normCh(a.ch as number[]);
@@ -1746,7 +1777,7 @@ export default function App() {
             if (Array.isArray(o.hist)) setHist(o.hist);
             if (o.order === "first" || o.order === "second") setOrder(o.order);
             if (o.quality === "quick" || o.quality === "normal" || o.quality === "thorough") setQuality(o.quality);
-            if (o.game && o.game.phase) setGame(o.game);
+            if (o.game && o.game.phase) { const g = restoreGame(o.game); if (g) setGame(g); }
           }
         }
       } catch (e) { /* ignore unreadable saved state */ }
@@ -1854,18 +1885,20 @@ export default function App() {
     let s2: S;
     // always use this hand's hidden deck order: resolving a search choice (Ultra Ball, Dusk Ball, Poffin, ...) takes cards
     // out of it, and a later search that reveals the deck checks the two agree ("world inconsistent (reveal)" bug)
-    try { s2 = apply(s, a, w); } catch (e) { setMsg("Error: " + String(e)); return; }
+    // run on a copy of the hidden deck and keep it only when the move succeeded, so a failure can never leave s and the deck out of step
+    const w2 = cloneWorld(w);
+    try { s2 = apply(s, a, w2); } catch (e) { setMsg("Error: " + String(e)); return; }
     let result = "";
     if (a.k === "errand") { const d: number[] = []; for (let i = 0; i < N; i++) for (let k = 0; k < s2.hand[i] - s.hand[i]; k++) d.push(i); result = "drew " + d.map((i: number) => NAMES[i]).join(", "); }
     if (a.k === "lillie" || a.k === "judge") result = "new hand: " + fmtCounts(s2.hand);
     if (a.k === "dusk" && s2.pend && s2.pend.seen) result = "bottom 7: " + fmtCounts(s2.pend.seen);
     if (s2.done && s2.first && s2.turn === 1) {
-      const hb = s2.hand.slice(); s2 = startTurn2(s2, w);
+      const hb = s2.hand.slice(); s2 = startTurn2(s2, w2);
       let d = -1; for (let i = 0; i < N; i++) if (s2.hand[i] > hb[i]) d = i;
       result = (result ? result + " \u00b7 " : "") + "end of turn 1 (opponent's turn skipped) \u00b7 turn 2: you drew " + (d >= 0 ? NAMES[d] : "nothing");
     }
     const steps = game.steps.concat([{ before, act: a, text, result, decision, turn: s.turn }]);
-    setGame({ ...game, s: s2, steps, phase: s2.done ? "done" : "play" });
+    setGame({ ...game, s: s2, w: w2, steps, phase: s2.done ? "done" : "play" });
     setMsg(""); setUltraOpen(false); setSlots(["-1", "-1", "-1"]); setView(-1); setCont([]); setPick([]); setUltraSel([]);
     if (!keepFlash.current) setFlash(""); keepFlash.current = false;
     if (s2.done) setAna([]);

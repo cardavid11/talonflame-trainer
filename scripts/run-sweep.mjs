@@ -1,5 +1,6 @@
 // Runs sweep60.ts against the trainer source and fails when any card is
-// tappable in the UI but illegal in the engine, or the reverse.
+// tappable in the UI but illegal in the engine, or the reverse; then runs the
+// engine fuzz (sweep/fuzz_engine.ts) that guards against crashes and deck drift.
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 
@@ -31,3 +32,18 @@ if (result.status !== 0 || !Number.isFinite(mismatches) || mismatches !== 0) {
 }
 
 console.log(`sweep ok: ${mismatches} mismatches`);
+
+// Regression fuzz: random legal move sequences (every search, both play orders, every drill mode, save/restore and double taps)
+// must never throw, and the player's known deck (s.K) must always agree with the hidden deck (w.deck).
+const fuzz = spawnSync(
+  process.execPath,
+  ["--experimental-strip-types", "sweep/fuzz_engine.ts", "src/page_v61_pushed.tsx", "3000"],
+  { encoding: "utf8" },
+);
+if (fuzz.stdout) process.stdout.write(fuzz.stdout);
+if (fuzz.stderr) process.stderr.write(fuzz.stderr);
+if (fuzz.error || fuzz.status !== 0) {
+  console.error("fuzz failed");
+  process.exit(1);
+}
+console.log("fuzz ok");
