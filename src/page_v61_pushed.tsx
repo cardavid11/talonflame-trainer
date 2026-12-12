@@ -1206,7 +1206,41 @@ type Order = "second" | "first";
 const ORDERS: { value: Order; label: string }[] = [{ value: "second", label: "2nd (going second)" }, { value: "first", label: "1st (going first)" }];
 interface Rec { date: string; mode: string; score: number; tags: string[]; order?: Order }
 type Phase = "idle" | "setup" | "play" | "done";
-interface SavedState { v?: number; hist: Rec[]; order?: Order; quality?: Quality; game?: Game }
+interface Rec2 extends Rec { id?: string }
+// id of a finished hand: its seed plus the number of moves played (a retry that ends differently is a different record)
+const handId = (g: { seed: number; steps: unknown[] }): string => g.seed + ":" + g.steps.length;
+// record a finished hand at most once: not if this id was already recorded (saved across reloads), and not if history already holds it
+function recordHand(hist: Rec[], rec: Rec, id: string, recordedId: string | null): { hist: Rec[]; added: boolean } {
+  if (recordedId === id) return { hist, added: false };
+  if (hist.some((h: Rec) => (h as Rec2).id === id)) return { hist, added: false };
+  return { hist: hist.concat([{ ...rec, id } as Rec]), added: true };
+}
+interface UiState { mode?: Mode; pick?: number[]; ultraOpen?: boolean; ultraSel?: number[]; recordedId?: string | null }
+interface SavedState { v?: number; hist: Rec[]; order?: Order; quality?: Quality; game?: Game; mode?: Mode; pick?: number[]; ultraOpen?: boolean; ultraSel?: number[]; recordedId?: string | null }
+const MODES_ALL: string[] = ["random", "nokanga", "noenergy", "nosup", "thin", "hunt"];
+// the drill-mode tab, the picker's current selection and the Ultra Ball discard prompt, restored from the saved state
+function restoreUi(o: UiState, g: Game | null): { mode: Mode | null; pick: number[]; ultraOpen: boolean; ultraSel: number[] } {
+  const ints = (a: unknown): number[] => Array.isArray(a) ? (a as unknown[]).filter((x: unknown) => typeof x === "number" && Number.isInteger(x) && (x as number) >= 0) as number[] : [];
+  let mode: Mode | null = typeof o.mode === "string" && MODES_ALL.indexOf(o.mode) >= 0 ? o.mode : null;
+  if (!mode && g && g.phase !== "idle" && typeof g.mode === "string" && MODES_ALL.indexOf(g.mode) >= 0) mode = g.mode;   // saves from before the mode was stored: the hand remembers its drill
+  const playing = !!g && g.phase === "play" && !!g.s;
+  const pend = playing ? (g as Game).s!.pend : null;
+  const pick = pend && (pend.kind === "hunt" || pend.kind === "hilda" || pend.kind === "dawn") ? ints(o.pick).filter((x: number) => x < N) : [];
+  const ultraOpen = playing && !pend && o.ultraOpen === true && (g as Game).s!.hand[ULTRA] > 0;
+  const ultraSel = ultraOpen ? ints(o.ultraSel).slice(0, 2) : [];
+  return { mode, pick, ultraOpen, ultraSel };
+}
+// Undo target. A search is one unit: if the last step answered a search (a "choose" step, e.g. "Ultra Ball finds nothing"), go back to before
+// the card that started it; if a search prompt is open, the last step started it, so undo that card. The Ultra Ball discard prompt is open
+// before the card is played, so while it is open Undo only undoes the previous move.
+function undoIndex(steps: { act: Act; before: Snap }[], pendOpen: boolean): number {
+  let i = steps.length - 1;
+  if (i < 0) return 0;
+  const isChoose = (k: number): boolean => steps[k].act.k === "choose" || !!steps[k].before.s.pend;
+  if (!pendOpen && steps[i].act.k === "choose") { while (i > 0 && isChoose(i)) i--; return i; }
+  while (i > 0 && steps[i].before.s.pend) i--;
+  return i;
+}
 interface Game { phase: Phase; mode: Mode; first: boolean; seed: number; hand7: number[]; mull: number; mullHands: number[][]; drew: number; s: S | null; w: World | null; steps: Step[] }
 const snap = (s: S, w: World): Snap => ({ s: copyS(s), deck: w.deck.slice(), prizes: w.prizes.slice(), rs: w.rng.s });
 const unsnapW = (p: Snap): World => { const r = new Rng(1); r.s = p.rs; return { deck: p.deck.slice(), prizes: p.prizes.slice(), rng: r }; };
@@ -1717,6 +1751,8 @@ function OptionTile({ o, w, onClick }: { o: number[]; w: number; onClick: () => 
 // plain-language reason for a Mistake that has no matching Learn rule, plus the nearest Solid/Likely rule if any
 function Row({ children }: { children?: React.ReactNode }) { return <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "flex-start" }}>{children}</div>; }
 
+declare const __BUILD_SHA__: string;
+const BUILD_LABEL: string = "v61 \u00b7 Dec 11 9:36 AM PT" + (typeof __BUILD_SHA__ === "string" && __BUILD_SHA__ ? " \u00b7 build " + __BUILD_SHA__ : "");
 export default function App() {
   const theme = useGrokTheme();
   const narrowApp = useNarrow();
@@ -1747,6 +1783,8 @@ export default function App() {
   const [tapMsg, setTapMsg] = useState<string>("");
   const keepFlash = useRef<boolean>(false);
   const recorded = useRef<number>(-1);
+  const recordedId = useRef<string | null>(null);
+  const actedOn = useRef<Game | null>(null);   // double-tap guard: one action per rendered game state
   // UX quick wins
   const [pick, setPick] = useState<number[]>([]);        // tapped picks for Hilda / Dawn / Talon Hunt
   const [ultraSel, setUltraSel] = useState<number[]>([]); // tapped hand positions for Ultra Ball discards
@@ -1777,7 +1815,13 @@ export default function App() {
             if (Array.isArray(o.hist)) setHist(o.hist);
             if (o.order === "first" || o.order === "second") setOrder(o.order);
             if (o.quality === "quick" || o.quality === "normal" || o.quality === "thorough") setQuality(o.quality);
-            if (o.game && o.game.phase) { const g = restoreGame(o.game); if (g) setGame(g); }
+            const g = o.game && o.game.phase ? restoreGame(o.game) : null;
+            if (g) setGame(g);
+            const ui = restoreUi(o as UiState, g);
+            if (ui.mode) setMode(ui.mode);
+            if (ui.pick.length) setPick(ui.pick);
+            if (ui.ultraOpen) { setUltraOpen(true); setUltraSel(ui.ultraSel); }
+            if (typeof (o as SavedState).recordedId === "string") recordedId.current = (o as SavedState).recordedId as string;
           }
         }
       } catch (e) { /* ignore unreadable saved state */ }
@@ -1791,11 +1835,11 @@ export default function App() {
     if (!restoredDone) return;
     let st: LS | null = null;
     try { st = getStore(); } catch (e) { st = null; }
-    const txt = JSON.stringify({ v: 2, hist, order, quality, game } as SavedState);
+    const txt = JSON.stringify({ v: 2, hist, order, quality, game, mode, pick, ultraOpen, ultraSel, recordedId: recordedId.current } as SavedState);
     MEM_STATE = txt;
     if (!st) return;
     try { st.setItem(KEY, txt); } catch (e) { setPersist(false); }
-  }, [hist, order, quality, game, restoredDone]);
+  }, [hist, order, quality, game, restoredDone, mode, pick, ultraOpen, ultraSel]);
   const saveHist = (h: Rec[]): void => { setHist(h); let st: LS | null = null; try { st = getStore(); } catch (e) { st = null; }
     let prev: { [k: string]: unknown } = {};
     try { const raw = (st ? st.getItem(KEY) : null) || MEM_STATE; const o = raw ? JSON.parse(raw) : null; if (o && !Array.isArray(o)) prev = o; } catch (e) { prev = {}; }
@@ -1848,8 +1892,11 @@ export default function App() {
   useEffect(() => {
     if (!analysisDone || recorded.current === game.seed) return;
     recorded.current = game.seed;
+    const id = handId(game);
     const tags = ana.filter((a: Ana) => a.mark === "mistake" || a.mark === "small").map((a: Ana) => a.tag);
-    saveHist(hist.concat([{ date: new Date().toISOString().slice(0, 16).replace("T", " "), mode: game.mode, score, tags, order: game.first ? "first" : "second" }]));
+    const r = recordHand(hist, { date: new Date().toISOString().slice(0, 16).replace("T", " "), mode: game.mode, score, tags, order: game.first ? "first" : "second" }, id, recordedId.current);
+    recordedId.current = id;
+    if (r.added) saveHist(r.hist); else setGame({ ...game });   // re-save so the recorded id is stored even when nothing was added
   }, [analysisDone]);
 
   const newHand = (ord: Order = order): void => {
@@ -1875,6 +1922,7 @@ export default function App() {
     setGame({ ...game, phase: "play", s, drew, steps: [] });
   };
   const doAct = (a: Act): void => {
+    if (actedOn.current === game) return;   // a second tap before the re-render would replay the same move on the same state
     setHint(null);
     const s = game.s as S; const w = game.w as World;
     const why = check(s, a);
@@ -1882,6 +1930,7 @@ export default function App() {
     const decision = s.pend ? choiceOptions(s).length > 1 : legalActions(s).length > 1;
     const before = snap(s, w);
     const text = fmtAction(a, s);
+    actedOn.current = game;   // from here on the move goes through (or fails with an error message): ignore a repeat tap on this same state
     let s2: S;
     // always use this hand's hidden deck order: resolving a search choice (Ultra Ball, Dusk Ball, Poffin, ...) takes cards
     // out of it, and a later search that reveals the deck checks the two agree ("world inconsistent (reveal)" bug)
@@ -1910,7 +1959,7 @@ export default function App() {
     while (i > 0 && game.steps[i].before.s.pend) i--;
     return i;
   };
-  const undoLast = (): void => { if (game.steps.length) { playOnFrom(undoTarget()); setUltraOpen(false); } };
+  const undoLast = (): void => { if (game.steps.length) { playOnFrom(undoIndex(game.steps, !!(game.s && game.s.pend))); setUltraOpen(false); } };
   const playOnFrom = (i: number): void => {
     const st = game.steps[i];
     setGame({ ...game, s: copyS(st.before.s), w: unsnapW(st.before), steps: game.steps.slice(0, i), phase: "play" });
@@ -2425,7 +2474,7 @@ export default function App() {
         <Row>
           {hist.length ? <Button label="Copy progress" onClick={copyProgress} /> : null}{hist.length && !persist ? <span style={{ fontSize: 13, color: sec(theme) }}>Progress is not saved if you reload the page (this view blocks storage), so copy it to keep it.</span> : null}
           {hist.length && !clearAsk ? <Button label="Clear all" variant="quiet" onClick={() => setClearAsk(true)} /> : null}
-          {clearAsk ? <Button label="Yes, delete all progress" variant="primary" onClick={() => { saveHist([]); setClearAsk(false); }} /> : null}
+          {clearAsk ? <Button label="Yes, delete all progress" variant="primary" onClick={() => { saveHist([]); setClearAsk(false); setCopyMsg(""); setExportTxt(""); }} /> : null}
           {clearAsk ? <Button label="Cancel" variant="quiet" onClick={() => setClearAsk(false)} /> : null}
         </Row>
         {copyMsg ? <div role="status" style={{ display: "inline-block", padding: "4px 10px", borderRadius: 8, border: "1px solid " + theme.border.default, fontSize: 13, fontWeight: 600, color: theme.text.primary }}>{copyMsg}</div> : null}
@@ -2462,7 +2511,7 @@ export default function App() {
         <Text>Going first, your first Talon Hunt comes a turn later but is more likely: turn 1 sets up (Duskull for a turn-2 Rare Candy, Run Errand, Ultra Ball) and you see one more card. The opponent's turn in between is not simulated (no hand disruption, item lock or knock-outs), so going-first numbers are an upper bound. Going second, Mega Kangaskhan ex among your first 8 cards lifts the chance of Talon Hunt from 36.1% to 64.6%. The measured rules are in Learn above.</Text>
         <Text>Limits: only our first turn is simulated (no opponent), Team Rocket's Watchtower and Budew's item lock are not modeled, setup benching is folded into the turn (equivalent except Meowth ex), and the solver samples a few deck orders per decision, so EVs carry noise.</Text>
       </Section>
-      <div style={{ fontSize: 12, color: sec(theme), textAlign: "right" }}>v61 \u00b7 Dec 11 9:36 AM PT</div>
+      <div style={{ fontSize: 12, color: sec(theme), textAlign: "right" }}>{BUILD_LABEL}</div>
     </Page>
   );
 }

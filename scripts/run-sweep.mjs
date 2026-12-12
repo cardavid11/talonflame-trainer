@@ -47,3 +47,18 @@ if (fuzz.error || fuzz.status !== 0) {
   process.exit(1);
 }
 console.log("fuzz ok");
+
+// Saved-state regressions: a finished hand is recorded once (also after reloads), the drill mode, picker selection and
+// Ultra Ball discard prompt are restored, and Undo treats a whole search (Ultra Ball included) as one step.
+const state = spawnSync(
+  process.execPath,
+  ["--experimental-strip-types", "sweep/state_tests.ts", "src/page_v61_pushed.tsx"],
+  { encoding: "utf8" },
+);
+if (state.stdout) process.stdout.write(state.stdout);
+if (state.stderr) process.stderr.write(state.stderr);
+if (state.error || state.status !== 0) {
+  console.error("state tests failed");
+  process.exit(1);
+}
+console.log("state tests ok");
