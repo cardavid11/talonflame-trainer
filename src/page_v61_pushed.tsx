@@ -1795,6 +1795,7 @@ export default function App() {
   const [fixIdx, setFixIdx] = useState<number>(0);
   const [hint, setHint] = useState<{ c: number; text: string } | null>(null);
   const [clearAsk, setClearAsk] = useState<boolean>(false);
+  const [orderAsk, setOrderAsk] = useState<Order | null>(null);   // play order the player tapped while a hand is in progress: applied only after a confirm
   const [fellBack, setFellBack] = useState<boolean>(false);
 
   const restored = useRef<boolean>(false);
@@ -2323,14 +2324,19 @@ export default function App() {
       <Section id="practice" heading="Practice" actions={<Button label="Deal new hand" icon="refresh" variant="primary" onClick={() => newHand()} />}>
         <Row>
           <Segmented<Order> options={ORDERS} value={order} onChange={(v: Order) => {
-            if (v === order) return;
+            if (v === order) { setOrderAsk(null); return; }
+            // switching play order mid-hand deals a fresh hand, so ask first instead of throwing the hand away
+            if (game.phase !== "idle") { setOrderAsk(v); return; }
             setOrder(v);
-            // switching play order mid-hand: deal a fresh hand for the new order
-            if (game.phase !== "idle") { newHand(v); setMsg("Play order changed to " + (v === "first" ? "going first" : "going second") + ": a fresh hand was dealt."); }
           }} />
           <div role="tablist" aria-label="Hand type" style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>{MODES.map((m: { value: Mode; label: string }) => <button key={m.value} type="button" role="tab" aria-selected={m.value === mode} data-label={m.label} onClick={() => setMode(m.value)} style={{ padding: "5px 10px", borderRadius: 8, cursor: "pointer", fontSize: 14, fontWeight: m.value === mode ? 700 : 500, color: theme.text.primary, background: m.value === mode ? "color-mix(in srgb, " + theme.text.accent + " 16%, transparent)" : "transparent", border: "1px solid " + (m.value === mode ? theme.text.accent : theme.border.default) }}>{m.label}</button>)}</div>
           <Segmented<Quality> options={[{ value: "quick", label: "Quick" }, { value: "normal", label: "Normal" }, { value: "thorough", label: "Deep" }]} value={quality} onChange={(v: Quality) => setQuality(v)} />
         </Row>
+        {orderAsk && game.phase !== "idle" ? <Row>
+          <Text>{"Switch to " + (orderAsk === "first" ? "going first" : "going second") + "? The hand in progress will be thrown away and a fresh hand dealt."}</Text>
+          <Button label={"Yes, switch to " + (orderAsk === "first" ? "going first" : "going second")} variant="primary" onClick={() => { const v = orderAsk; setOrderAsk(null); setOrder(v); newHand(v); setMsg("Play order changed to " + (v === "first" ? "going first" : "going second") + ": a fresh hand was dealt."); }} />
+          <Button label="Keep this hand" variant="quiet" onClick={() => setOrderAsk(null)} />
+        </Row> : null}
         <Text>{MODE_HELP[mode]}</Text>
         <details><summary style={{ cursor: "pointer", fontSize: 13, color: sec(theme) }}>About grading speed</summary><div style={{ fontSize: 13, color: sec(theme), marginTop: 4 }}>{QUAL_HELP}</div></details>
         {fellBack && game.phase !== "idle" ? <Callout lead="Drill mode not matched." tone="warning">After 20,000 tries no deal fitted this drill mode, so this is a random hand.</Callout> : null}
